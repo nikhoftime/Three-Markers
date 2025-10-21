@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Scan the QR Codes!</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link href="https://fonts.googleapis.com/css2?family=Alumni+Sans:wght@700;800&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.min.js"></script>
+<style>
+  :root { --bg:#000; --fg:#fff; --accent:#62f5a5; --muted:#cfd6dc; }
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font:16px/1.25 'Alumni Sans',system-ui,Segoe UI,Roboto,Arial}
+  .wrap{height:100%;display:flex;flex-direction:column;align-items:center;gap:18px;padding:28px}
+  h1{margin:0 0 6px;font-size:64px;letter-spacing:.5px}
+  .controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  button{background:#0b0f14;color:#cfe3f5;border:1px solid #243141;border-radius:12px;padding:10px 16px;font-size:18px;cursor:pointer}
+  button.primary{border-color:var(--accent);color:var(--accent)}
+  #status{font-size:16px;opacity:.9}
+
+  .stage{position:relative;width:min(1100px,95vw);aspect-ratio:16/9}
+  .wall{position:absolute;inset:0;display:grid;grid-template-columns:repeat(4,1fr);grid-template-rows:repeat(2,1fr);gap:42px;padding:10px}
+  .tile{display:grid;place-items:center;transition:opacity .35s ease}
+  .tile img{width:100%;height:100%;object-fit:contain;filter:drop-shadow(0 0 .75rem rgba(255,255,255,.06))}
+  .tile.gone{opacity:0;pointer-events:none;visibility:hidden}
+  canvas.p5Overlay{position:absolute;inset:0;pointer-events:none}
+
+  /* Hidden webcam (we only need frames, not the preview) */
+  #v{display:none}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Scan the QR Codes!</h1>
+
+  <div class="controls">
+    <button id="startBtn" class="primary">Start Camera</button>
+    <button id="stopBtn">Stop Camera</button>
+    <span id="status">Loading…</span>
+  </div>
+
+  <div class="stage" id="stage">
+    <div class="wall" id="wall">
+      <!-- Repeat your two images; duplicates are fine -->
+      <div class="tile"><img src="ntu nus white qr 1.png" alt=""></div>
+      <div class="tile"><img src="ntu nus white qr 2.png" alt=""></div>
+      <div class="tile"><img src="ntu nus white qr 1.png" alt=""></div>
+      <div class="tile"><img src="ntu nus white qr 2.png" alt=""></div>
+      <div class="tile"><img src="ntu nus white qr 1.png" alt=""></div>
+      <div class="tile"><img src="ntu nus white qr 2.png" alt=""></div>
+      <div class="tile"><img src="ntu nus white qr 1.png" alt=""></div>
+      <div class="tile"><img src="ntu nus white qr 2.png" alt=""></div>
+    </div>
+  </div>
+</div>
+
+<video id="v" playsinline muted></video>
+
+<script>
+/* =================== CONFIG =================== */
+const DECODE_EVERY_MS = 120;
+const REARM_MS = 400; // short cooldown between triggers
+
+/* =================== STATE ==================== */
+const v = document.getElementById('v');
+const wall = document.getElementById('wall');
+const statusEl = document.getElementById('status');
+
+let stream=null, running=false, armed=true, lastDecode=0;
+
+/* Each tile: { el, imgEl, payload, gone:false } */
+const tiles = [];
+const referencePayloads = new Set();
+
+/* Helpers */
+const setStatus = s => statusEl.textContent = s;
+
+/* Decode a QR from an <img> element */
+function decodeImageElement(img){
+  return new Promise(resolve=>{
+    const c=document.createElement('canvas');
+    const x=c.getContext('2d',{willReadFrequently:true});
+    const w=img.naturalWidth||img.width, h=img.naturalHeight||img.height;
+    c.width=w; c.height=h;
+    x.drawImage(img,0,0,w,h);
+    try{
+      const frame=x.getImageData(0,0,w,h);
+      const res=jsQR(frame.data, frame.width, frame.height, { inversionAttempts:'attemptBoth' });
+      resolve(res && res.data ? res.data.trim() : null);
+    }catch(e){ console.error('decodeImageElement error', e); resolve(null); }
+  });
+}
+
+/* Prepare tiles: decode each tile's payload once */
+async function prepareTiles(){
+  const tileEls = Array.from(wall.querySelectorAll('.tile'));
+  for(const el of tileEls){
+    const img = el.querySelector('img');
+    if(!img.complete) await new Promise(r=>{ img.onload=r; img.onerror=r; });
+    const payload = await decodeImageElement(img);
+    const t = { el, imgEl: img, payload, gone:false };
+    tiles.push(t);
+    if(payload) referencePayloads.add(payload);
+  }
+  if(referencePayloads.size===0){
+    setStatus('Could not decode any tile images. Serve via http(s) (e.g., GitHub Pages).');
+  }else{
+    setStatus('Ready — click “Start Camera”.');
+  }
+}
+
+/* Camera control */
+async function startCamera(){
+  try{
+    stream = await navigator.mediaDevices.getUserMedia({video:{width:{ideal:1280},height:{ideal:720}}});
+    v.srcObject = stream; await v.play();
+    running=true; setStatus('Running — aim at a tile QR.');
+    requestAnimationFrame(decodeTick);
+  }catch(err){
+    console.error(err);
+    setStatus('Camera error. If opened via file://, use GitHub Pages or a local server.');
+  }
+}
+function stopCamera(){
+  running=false;
+  if(stream){ stream.getTracks().forEach(t=>t.stop()); }
+  v.srcObject=null; stream=null;
+  setStatus('Camera stopped.');
+}
+
+/* ------------- Fireworks (p5 overlay) ------------- */
+let particles=[];
+function setup(){
+  const stage=document.getElementById('stage');
+  const c=createCanvas(stage.clientWidth, stage.clientHeight);
+  c.elt.classList.add('p5Overlay');
+  c.parent('stage');
+  noStroke();
+}
+function windowResized(){
+  const stage=document.getElementById('stage');
+  resizeCanvas(stage.clientWidth, stage.clientHeight);
+}
+class Particle{
+  constructor(x,y){
+    this.x=x; this.y=y;
+    const a=Math.random()*Math.PI*2, s=3+Math.random()*3;
+    this.vx=Math.cos(a)*s; this.vy=Math.sin(a)*s;
+    this.a=1; this.r=2+Math.random()*2;
+  }
+  step(){ this.x+=this.vx; this.y+=this.vy; this.vy+=0.03; this.a-=0.014; return this.a>0; }
+  draw(){ fill(98,245,165,this.a*255); circle(this.x,this.y,this.r*2); }
+}
+function boomAt(x,y){ for(let i=0;i<140;i++) particles.push(new Particle(x,y)); }
+function draw(){
+  clear();
+  particles = particles.filter(p=>{ const alive=p.step(); if(alive) p.draw(); return alive; });
+}
+
+/* Utility: point-in-rect in wall-local coords */
+function pointInRect(px,py, rect){ return px>=rect.x && py>=rect.y && px<=rect.x+rect.w && py<=rect.y+rect.h; }
+
+/* Find the visible tile under a given wall-local point */
+function findTileAtPoint(px, py){
+  const wallBox = wall.getBoundingClientRect();
+  for(const t of tiles){
+    if(t.gone) continue;
+    const r = t.el.getBoundingClientRect();
+    const rect = { x: r.left - wallBox.left, y: r.top - wallBox.top, w: r.width, h: r.height };
+    if(pointInRect(px,py,rect)) return { tile:t, rect };
+  }
+  return null;
+}
+
+/* Hide a tile (fade out) */
+function removeTile(tile){
+  if(tile.gone) return;
+  tile.gone = true;
+  tile.el.classList.add('gone');
+}
+
+/* ----------- Webcam decode loop (jsQR) ----------- */
+function decodeTick(){
+  if(!running){ return; }
+
+  const now=performance.now();
+  if(now - lastDecode < DECODE_EVERY_MS){ return requestAnimationFrame(decodeTick); }
+  lastDecode = now;
+
+  const vw=v.videoWidth, vh=v.videoHeight;
+  if(!vw || !vh){ return requestAnimationFrame(decodeTick); }
+
+  if(!decodeTick._c){ decodeTick._c=document.createElement('canvas'); decodeTick._x=decodeTick._c.getContext('2d'); }
+  const c=decodeTick._c, x=decodeTick._x;
+  c.width=vw; c.height=vh;
+  x.drawImage(v,0,0,vw,vh);
+
+  let res=null;
+  try{
+    const img=x.getImageData(0,0,vw,vh);
+    res=jsQR(img.data,img.width,img.height,{inversionAttempts:'attemptBoth'});
+  }catch(e){ /* ignore read errors */ }
+
+  if(res && res.data){
+    const live = res.data.trim();
+    if(!referencePayloads.has(live)){ // only react to our two known QRs
+      requestAnimationFrame(decodeTick); return;
+    }
+
+    // Map camera polygon -> wall-local coords (same math as drawing overlay)
+    const cw = wall.clientWidth, ch = wall.clientHeight;
+    const scale = Math.min(cw/vw, ch/vh);
+    const dx = (cw - vw*scale)/2;
+    const dy = (ch - vh*scale)/2;
+    function conv(p){ return { x: dx + p.x*scale, y: dy + p.y*scale }; }
+
+    const loc = res.location;
+    const pts = [
+      conv(loc.topLeftCorner),
+      conv(loc.topRightCorner),
+      conv(loc.bottomRightCorner),
+      conv(loc.bottomLeftCorner)
+    ];
+    // use centroid to pick the tile
+    const cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x)/4;
+    const cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y)/4;
+
+    const hit = findTileAtPoint(cx, cy);
+    if(hit && armed){
+      // optional: also ensure the tile's own payload matches (safety)
+      if(hit.tile.payload && hit.tile.payload === live){
+        armed = false;
+        // fireworks at tile center
+        const centerX = hit.rect.x + hit.rect.w/2;
+        const centerY = hit.rect.y + hit.rect.h/2;
+        boomAt(centerX, centerY);
+        // hide the exact tile
+        removeTile(hit.tile);
+        setTimeout(()=>{ armed=true; }, REARM_MS);
+      }
+    }
+  }
+
+  requestAnimationFrame(decodeTick);
+}
+
+/* ----------- Wire up UI and boot ----------- */
+document.getElementById('startBtn').onclick = startCamera;
+document.getElementById('stopBtn').onclick  = stopCamera;
+
+(async function boot(){
+  await prepareTiles();            // decode payload of each on-screen tile
+  if(referencePayloads.size>0){
+    setStatus('Ready — click “Start Camera”.');
+  }
+})();
+</script>
+</body>
+</html>
+
